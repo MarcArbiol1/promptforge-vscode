@@ -17,11 +17,30 @@ No data leaves your computer.
 2. **Copy & open** — one click copies the optimized prompt **and** opens that
    model's site in your browser, ready to paste (Cmd/Ctrl+V). Also plain **Copy**
    and **Insert into editor**.
-3. **Score** — rates your *original* prompt across five 0–20 dimensions (clarity,
-   specificity, context, format, role & tone) → total **/100**, with strengths
-   and weaknesses, so you learn what made it weak.
-4. **Optional local preview** — tick the box to also run the prompt on your local
-   model and see a sample answer (off by default).
+3. **Before → After score** — scores your original prompt *and* the optimized one
+   across five 0–20 dimensions (clarity, specificity, context, format, role &
+   tone) and shows the gain, e.g. `27 → 89 (▲ +62)`.
+4. **Style variants** — regenerate the prompt as **Balanced / Concise / Detailed /
+   Step-by-step** with one click; each is re-scored.
+5. **🪙 Token saver** — compresses the prompt to the fewest tokens that preserve
+   its meaning, with a before/after token estimate (typically 40–65% smaller).
+6. **Diff view** — highlights exactly what changed between your prompt and the
+   optimized one.
+7. **Explain the score** — click any score dimension for a one-line, actionable
+   tip on how to improve it.
+8. **Templates** — start from common patterns (email, summarize, code review,
+   ELI5, extract JSON, brainstorm).
+9. **History** — your recent prompts and their optimized versions are saved;
+   click one to restore it.
+10. **Optional local preview** — tick the box to also run the prompt on your local
+    model and see a sample answer (off by default).
+
+## Shortcuts
+
+| Action | Mac | Win/Linux |
+| --- | --- | --- |
+| Open PromptForge panel | `Cmd+Alt+P` | `Ctrl+Alt+P` |
+| Forge selected text | `Cmd+Alt+O` | `Ctrl+Alt+O` |
 
 ## Requirements
 
@@ -71,6 +90,7 @@ code promptforge-vscode   # or: cursor promptforge-vscode
 | --- | --- | --- |
 | `promptforge.ollamaUrl` | `http://localhost:11434` | Your Ollama server URL |
 | `promptforge.model` | `gemma3:4b` | Default model |
+| `promptforge.customTargets` | `{}` | Extra "Copy & open" targets as a name→URL map, e.g. `{"My local UI": "http://localhost:3000"}` |
 
 Switch models per-run in the panel dropdown (it lists everything you've pulled).
 
