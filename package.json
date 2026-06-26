@@ -73,7 +73,8 @@
         "promptforge.ollamaUrl": {
           "type": "string",
           "default": "http://localhost:11434",
-          "description": "Base URL of your local Ollama server."
+          "scope": "machine",
+          "description": "Base URL of your local Ollama server. Machine-scoped: cannot be overridden by a workspace, so a malicious repo can't redirect your prompts."
         },
         "promptforge.model": {
           "type": "string",
@@ -83,7 +84,8 @@
         "promptforge.customTargets": {
           "type": "object",
           "default": {},
-          "description": "Extra target models for the 'Copy & open' button, as a name → URL map. Example: {\"My local UI\": \"http://localhost:3000\"}",
+          "scope": "machine",
+          "description": "Extra target models for the 'Copy & open' button, as a name → URL map (http/https only). Example: {\"My local UI\": \"http://localhost:3000\"}",
           "additionalProperties": { "type": "string" }
         }
       }
