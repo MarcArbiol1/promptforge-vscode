@@ -63,16 +63,16 @@ No data leaves your computer.
 
 ```bash
 # VS Code
-git clone https://github.com/yourname/promptforge-vscode ~/.vscode/extensions/promptforge
+git clone https://github.com/MarcArbiol1/promptforge-vscode ~/.vscode/extensions/promptforge
 # Cursor
-git clone https://github.com/yourname/promptforge-vscode ~/.cursor/extensions/promptforge
+git clone https://github.com/MarcArbiol1/promptforge-vscode ~/.cursor/extensions/promptforge
 ```
 Then reload the window (`Cmd/Ctrl+Shift+P → Reload Window`).
 
 ### Option C — run from source (for hacking on it)
 
 ```bash
-git clone https://github.com/yourname/promptforge-vscode
+git clone https://github.com/MarcArbiol1/promptforge-vscode
 code promptforge-vscode   # or: cursor promptforge-vscode
 # Press F5 to launch an Extension Development Host with PromptForge loaded.
 ```

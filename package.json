@@ -12,7 +12,7 @@
   "keywords": ["prompt", "ollama", "gemma", "local", "ai", "llm", "optimize"],
   "repository": {
     "type": "git",
-    "url": "https://github.com/yourname/promptforge-vscode"
+    "url": "https://github.com/MarcArbiol1/promptforge-vscode"
   },
   "activationEvents": [],
   "main": "./extension.js",
