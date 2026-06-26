@@ -172,16 +172,20 @@ Respond ONLY with JSON in exactly this shape:
 
 function optimizeTemplate(prompt, goal, target, style) {
   const styleInstr = STYLE_INSTRUCTIONS[style] || STYLE_INSTRUCTIONS.Balanced;
-  return `You are an expert prompt engineer. Rewrite the user's prompt so a language model
-will produce the best possible result.
+  return `You are an expert prompt engineer specializing in prompts for SOFTWARE DEVELOPMENT
+(used inside a code editor). Rewrite the user's prompt so an AI coding assistant produces
+the best possible result.
 
 ${targetBlock(target)}
 
 Style for this rewrite: ${styleInstr}
 
 Keep the user's original intent. Improve it by: making the task explicit, adding helpful
-structure and constraints, specifying the output format, and removing ambiguity. Do NOT
-answer the prompt — only rewrite the prompt itself.
+structure and constraints, and removing ambiguity. When the task involves code, prefer to:
+name the language/framework and version when relevant, ask for complete and runnable code in
+fenced code blocks, specify error handling and edge cases, request brief explanations or
+comments, and define the expected output format. If the task is clearly NOT about code,
+optimize it normally. Do NOT answer the prompt — only rewrite the prompt itself.
 
 ${goalBlock(goal)}
 
@@ -198,13 +202,16 @@ Respond ONLY with JSON in exactly this shape:
 }
 
 function tokenSaveTemplate(prompt) {
-  return `You are a prompt-compression expert. Rewrite the prompt below to use as FEW tokens
-as possible while preserving its full meaning and every important instruction.
+  return `You are a prompt-compression expert. Rewrite the prompt below to use FEWER tokens
+while preserving its FULL meaning and EVERY instruction. The result must still be a
+complete, usable prompt — never a fragment, title, or summary.
 
 Rules:
-- Remove filler, redundancy, politeness, and obvious words.
-- Keep all concrete constraints, the task, and the output format.
-- Use terse, telegraphic phrasing where it does not lose meaning.
+- Remove only filler, redundancy, politeness, and obvious words.
+- KEEP every concrete instruction, constraint, the core task, and the output format.
+- Keep it grammatical and unambiguous; terseness must not lose meaning.
+- If the prompt is already concise, return it essentially unchanged.
+- The compressed prompt must contain at least the task and all key requirements.
 - Do NOT answer the prompt — only compress it.
 
 PROMPT TO COMPRESS:
@@ -214,7 +221,7 @@ ${prompt}
 
 Respond ONLY with JSON in exactly this shape:
 {
-  "optimized_prompt": "the compressed prompt, ready to copy and paste",
+  "optimized_prompt": "the compressed prompt, still complete and usable",
   "changes": ["short bullet naming what you trimmed"]
 }`;
 }
@@ -380,7 +387,7 @@ class PromptForgeProvider {
             post({ type: "status", status: "Re-scoring…" });
             score = await scorePrompt(msg.model, opt.optimizedPrompt, msg.goal);
           }
-          post({ type: "reoptimized", optimizedPrompt: opt.optimizedPrompt, changes: opt.changes, optimizedScore: score });
+          post({ type: "reoptimized", mode: "style", optimizedPrompt: opt.optimizedPrompt, changes: opt.changes, optimizedScore: score });
           return;
         }
 
@@ -395,7 +402,7 @@ class PromptForgeProvider {
             post({ type: "status", status: "Re-scoring…" });
             score = await scorePrompt(msg.model, compressed, msg.goal);
           }
-          post({ type: "reoptimized", optimizedPrompt: compressed, changes: out.changes || [], optimizedScore: score });
+          post({ type: "reoptimized", mode: "token", optimizedPrompt: compressed, changes: out.changes || [], optimizedScore: score });
           return;
         }
 
@@ -514,15 +521,15 @@ class PromptForgeProvider {
   .hist .t { color: var(--vscode-descriptionForeground); font-size:10px; }
 </style></head>
 <body>
-  <p class="intro">Turns a rough prompt into an <b>optimized prompt</b> you can paste into any model. Scored & improved locally — nothing leaves your machine.</p>
+  <p class="intro">Turns a rough <b>coding prompt</b> into an optimized one you can paste into any AI model. Tuned for software work, scored & improved locally — nothing leaves your machine.</p>
 
   <label for="template">Start from a template (optional)</label>
   <select id="template"></select>
 
   <label for="prompt">Your prompt</label>
-  <textarea id="prompt" rows="5" placeholder="Paste the rough prompt you want to improve…"></textarea>
+  <textarea id="prompt" rows="5" placeholder="e.g. make a function that dedupes an array"></textarea>
   <label for="goal">What result are you seeking? (optional)</label>
-  <textarea id="goal" rows="2" placeholder="e.g. an email that sounds professional and convinces my boss"></textarea>
+  <textarea id="goal" rows="2" placeholder="e.g. a typed TypeScript util with tests, no dependencies"></textarea>
   <label for="target">Optimize for &amp; open in</label>
   <select id="target"></select>
   <label for="model">Local AI that does the work <span class="hint">(scores & rewrites, on your machine)</span></label>
@@ -595,12 +602,15 @@ class PromptForgeProvider {
 
   const TEMPLATES = {
     '— none —': { prompt: '', goal: '' },
-    'Professional email': { prompt: 'Write a professional email about ', goal: 'a clear, polite, persuasive email' },
-    'Summarize text': { prompt: 'Summarize the following text:\\n\\n', goal: 'a concise, faithful summary with key points' },
-    'Code review': { prompt: 'Review this code and suggest improvements:\\n\\n', goal: 'actionable feedback on bugs, clarity, and performance' },
-    'Explain like I\\'m 5': { prompt: 'Explain the following concept simply: ', goal: 'a clear explanation a beginner can understand' },
-    'Extract structured data': { prompt: 'Extract the key fields from this text as JSON:\\n\\n', goal: 'valid JSON with the important fields' },
-    'Brainstorm ideas': { prompt: 'Brainstorm creative ideas for ', goal: 'a diverse list of original, practical ideas' },
+    'Write a feature': { prompt: 'Implement the following feature:\\n\\n', goal: 'clean, working code that follows the existing project conventions' },
+    'Debug an error': { prompt: 'I am getting this error. Find the cause and fix it:\\n\\n', goal: 'the root cause explained and a corrected code snippet' },
+    'Refactor code': { prompt: 'Refactor this code for readability and performance:\\n\\n', goal: 'cleaner, faster code with the same behavior' },
+    'Code review': { prompt: 'Review this code and suggest improvements:\\n\\n', goal: 'actionable feedback on bugs, clarity, security, and performance' },
+    'Write tests': { prompt: 'Write unit tests for this code:\\n\\n', goal: 'thorough tests covering edge cases in the project test framework' },
+    'Explain code': { prompt: 'Explain what this code does, step by step:\\n\\n', goal: 'a clear walkthrough a teammate could follow' },
+    'Write a regex': { prompt: 'Write a regular expression that ', goal: 'a correct regex with a short explanation and examples' },
+    'SQL query': { prompt: 'Write a SQL query that ', goal: 'a correct, efficient query with brief notes' },
+    'Commit / PR message': { prompt: 'Write a commit message and PR description for these changes:\\n\\n', goal: 'a clear, conventional commit message and concise PR summary' },
   };
 
   $('template').innerHTML = Object.keys(TEMPLATES).map(t => '<option>' + esc(t) + '</option>').join('');
@@ -716,6 +726,7 @@ class PromptForgeProvider {
     curStyle = d.style || 'Balanced';
     setStyleChips(curStyle);
     $('optimized').textContent = d.optimizedPrompt || '(none generated)';
+    if (last) last.baseOptimized = d.optimizedPrompt || '';
     bullets('changes', d.changes);
     setTokenMeta();
     renderScores(d);
@@ -729,8 +740,14 @@ class PromptForgeProvider {
   }
 
   function applyReoptimized(m) {
-    $('go').disabled = false; $('status').style.display = 'none';
-    if (last) { last.optimizedPrompt = m.optimizedPrompt; last.changes = m.changes; last.optimizedScore = m.optimizedScore; }
+    $('go').disabled = false; $('tokensave').disabled = false; $('status').style.display = 'none';
+    if (!m.optimizedPrompt) { $('err').textContent = 'Rewrite came back empty — kept the previous prompt.'; return; }
+    if (last) {
+      last.optimizedPrompt = m.optimizedPrompt; last.changes = m.changes; last.optimizedScore = m.optimizedScore;
+      // Only a fresh style/analyze updates the compression baseline — token-save never does,
+      // so clicking Token saver repeatedly always works from the full prompt (no degradation).
+      if (m.mode === 'style') last.baseOptimized = m.optimizedPrompt;
+    }
     $('optimized').textContent = m.optimizedPrompt || '(none generated)';
     bullets('changes', m.changes);
     setTokenMeta();
@@ -777,8 +794,11 @@ class PromptForgeProvider {
 
   $('tokensave').onclick = () => {
     if (!last) return;
-    $('go').disabled = true; $('status').style.display = 'block'; $('status').textContent = 'Token saver…';
-    vscode.postMessage({ type: 'tokenSave', model: $('model').value, text: $('optimized').textContent, goal: last.goal || $('goal').value });
+    // Always compress the full optimized prompt (stable baseline), never the already-compressed text.
+    const source = last.baseOptimized || last.optimizedPrompt || $('optimized').textContent;
+    $('go').disabled = true; $('tokensave').disabled = true;
+    $('status').style.display = 'block'; $('status').textContent = 'Token saver…';
+    vscode.postMessage({ type: 'tokenSave', model: $('model').value, text: source, goal: last.goal || $('goal').value });
   };
 
   $('go').onclick = () => {
