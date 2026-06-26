@@ -2,7 +2,7 @@
   "name": "promptforge",
   "displayName": "PromptForge",
   "description": "Score and optimize your prompts with your own local AI (Ollama / Gemma). Paste a prompt, get a 0-100 score, and a better rewrite — without leaving your editor.",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "publisher": "marc",
   "license": "MIT",
   "engines": {

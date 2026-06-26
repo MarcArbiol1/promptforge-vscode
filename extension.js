@@ -126,9 +126,23 @@ Respond ONLY with JSON in exactly this shape:
 }`;
 }
 
-function optimizeTemplate(prompt, goal) {
+function targetBlock(target) {
+  target = (target || "").trim();
+  if (!target || target === "Any model") {
+    return "The optimized prompt will be pasted into a capable general-purpose AI model.";
+  }
+  return (
+    "The optimized prompt will be pasted into " + target + ". Tailor wording, " +
+    "structure, and any formatting conventions to get the best results specifically " +
+    "from " + target + "."
+  );
+}
+
+function optimizeTemplate(prompt, goal, target) {
   return `You are an expert prompt engineer. Rewrite the user's prompt so a language model
 will produce the best possible result.
+
+${targetBlock(target)}
 
 Keep the user's original intent. Improve it by: making the task explicit, adding helpful
 structure and constraints, specifying the output format, and removing ambiguity. Do NOT
@@ -150,7 +164,7 @@ Respond ONLY with JSON in exactly this shape:
 
 // ------------------------------- Analysis ---------------------------------- //
 
-async function analyze({ prompt, goal, model, runOutput }, onProgress) {
+async function analyze({ prompt, goal, model, target, runOutput }, onProgress) {
   prompt = (prompt || "").trim();
   if (!prompt) throw new Error("Empty prompt.");
   const result = { model };
@@ -186,7 +200,7 @@ async function analyze({ prompt, goal, model, runOutput }, onProgress) {
 
   onProgress && onProgress("Optimizing your prompt…");
   const optimized = extractJson(
-    await ollamaGenerate(model, optimizeTemplate(prompt, goal), { forceJson: true, temperature: 0.5 })
+    await ollamaGenerate(model, optimizeTemplate(prompt, goal, target), { forceJson: true, temperature: 0.5 })
   );
   result.optimizedPrompt = (optimized.optimized_prompt || "").trim();
   result.changes = optimized.changes || [];
@@ -239,6 +253,14 @@ class PromptForgeProvider {
       if (msg.type === "copy") {
         await vscode.env.clipboard.writeText(msg.text || "");
         vscode.window.showInformationMessage("PromptForge: optimized prompt copied.");
+        return;
+      }
+      if (msg.type === "copyOpen") {
+        await vscode.env.clipboard.writeText(msg.text || "");
+        if (msg.url) await vscode.env.openExternal(vscode.Uri.parse(msg.url));
+        vscode.window.showInformationMessage(
+          "PromptForge: prompt copied — paste it (Cmd/Ctrl+V) in the opened tab."
+        );
         return;
       }
       if (msg.type === "insert") {
@@ -312,9 +334,10 @@ class PromptForgeProvider {
   <textarea id="prompt" rows="5" placeholder="Paste the rough prompt you want to improve…"></textarea>
   <label for="goal">What result are you seeking? (optional)</label>
   <textarea id="goal" rows="2" placeholder="e.g. an email that sounds professional and convinces my boss"></textarea>
-  <div class="row">
-    <select id="model" style="flex:1"></select>
-  </div>
+  <label for="target">Optimize for &amp; open in</label>
+  <select id="target"></select>
+  <label for="model">Local AI that does the work <span class="hint">(scores & rewrites, on your machine)</span></label>
+  <select id="model"></select>
   <div class="row">
     <label class="check"><input type="checkbox" id="run"> Also preview a sample answer on local AI <span class="hint">(writes an actual answer — usually leave off)</span></label>
   </div>
@@ -328,8 +351,9 @@ class PromptForgeProvider {
     <h2>✨ Optimized prompt — copy this into your model</h2>
     <div class="pre" id="optimized"></div>
     <div class="row">
-      <button id="copy">📋 Copy prompt</button>
-      <button id="insert" class="secondary">Insert into editor</button>
+      <button id="copyOpen">🚀 Copy &amp; open</button>
+      <button id="copy" class="secondary">📋 Copy</button>
+      <button id="insert" class="secondary">Insert</button>
     </div>
     <h2>What changed</h2><ul id="changes"></ul>
     <h2>Score of your original prompt</h2>
@@ -350,6 +374,22 @@ class PromptForgeProvider {
   const vscode = acquireVsCodeApi();
   const $ = (id) => document.getElementById(id);
   const color = (p) => p >= 0.75 ? 'var(--good)' : p >= 0.5 ? 'var(--mid)' : 'var(--bad)';
+
+  const TARGETS = {
+    'ChatGPT': 'https://chatgpt.com/',
+    'Claude':  'https://claude.ai/new',
+    'Gemini':  'https://gemini.google.com/app',
+    'Perplexity': 'https://www.perplexity.ai/',
+    'Grok':    'https://grok.com/',
+    'Any model': ''
+  };
+  $('target').innerHTML = Object.keys(TARGETS).map(t => '<option>' + t + '</option>').join('');
+  function syncOpenBtn() {
+    const t = $('target').value;
+    $('copyOpen').textContent = TARGETS[t] ? ('🚀 Copy & open ' + t) : '🚀 Copy';
+  }
+  $('target').onchange = syncOpenBtn;
+  syncOpenBtn();
 
   vscode.postMessage({ type: 'ready' });
 
@@ -401,9 +441,10 @@ class PromptForgeProvider {
     $('err').textContent = '';
     if (!prompt) { $('err').textContent = 'Paste a prompt first.'; return; }
     $('go').disabled = true; $('status').style.display = 'block'; $('status').textContent = 'Working…';
-    vscode.postMessage({ type: 'analyze', prompt, goal: $('goal').value, model: $('model').value, runOutput: $('run').checked });
+    vscode.postMessage({ type: 'analyze', prompt, goal: $('goal').value, model: $('model').value, target: $('target').value, runOutput: $('run').checked });
   };
   $('copy').onclick = () => vscode.postMessage({ type: 'copy', text: $('optimized').textContent });
+  $('copyOpen').onclick = () => vscode.postMessage({ type: 'copyOpen', text: $('optimized').textContent, url: TARGETS[$('target').value] });
   $('insert').onclick = () => vscode.postMessage({ type: 'insert', text: $('optimized').textContent });
 </script>
 </body></html>`;

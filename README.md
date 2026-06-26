@@ -11,14 +11,17 @@ No data leaves your computer.
 
 ## What it does
 
-1. **Run** — sends your prompt to a local model so you see the real output.
-2. **Score** — rates the *prompt* (not the answer) across five 0–20 dimensions:
-   clarity, specificity, context, format, role & tone → total **/100**, with
-   strengths and weaknesses.
-3. **Optimize** — rewrites it into a better prompt for your stated goal and lists
-   what changed.
-4. **Compare** — runs the optimized prompt so you can see the improvement.
-   **Copy** it or **Insert** it straight into your editor.
+1. **Optimize** — rewrites your rough prompt into a polished one, **tailored to
+   the target model** you pick (ChatGPT, Claude, Gemini, …) and your stated goal.
+   This is the main deliverable — a prompt to paste elsewhere, *not* an answer.
+2. **Copy & open** — one click copies the optimized prompt **and** opens that
+   model's site in your browser, ready to paste (Cmd/Ctrl+V). Also plain **Copy**
+   and **Insert into editor**.
+3. **Score** — rates your *original* prompt across five 0–20 dimensions (clarity,
+   specificity, context, format, role & tone) → total **/100**, with strengths
+   and weaknesses, so you learn what made it weak.
+4. **Optional local preview** — tick the box to also run the prompt on your local
+   model and see a sample answer (off by default).
 
 ## Requirements
 
