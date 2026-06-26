@@ -85,6 +85,7 @@ async function ollamaGenerate(model, prompt, { forceJson = false, temperature = 
   const payload = { model, prompt, stream: false, options: { temperature } };
   if (forceJson) payload.format = "json";
   const body = await httpJson("POST", url + "/api/generate", payload);
+  if (body && body.error) throw new Error(String(body.error));
   return (body.response || "").trim();
 }
 
@@ -326,6 +327,8 @@ class PromptForgeProvider {
   constructor(context) {
     this.context = context;
     this.view = null;
+    this.ready = false;
+    this.pendingPrompt = null;
   }
 
   history() {
@@ -344,6 +347,7 @@ class PromptForgeProvider {
 
   resolveWebviewView(webviewView) {
     this.view = webviewView;
+    this.ready = false;
     webviewView.webview.options = { enableScripts: true };
     webviewView.webview.html = this.html();
     const post = (m) => webviewView.webview.postMessage(m);
@@ -359,6 +363,11 @@ class PromptForgeProvider {
             targets: targets(),
             history: this.history(),
           });
+          this.ready = true;
+          if (this.pendingPrompt != null) {
+            post({ type: "setPrompt", text: this.pendingPrompt });
+            this.pendingPrompt = null;
+          }
           return;
         }
 
@@ -443,6 +452,12 @@ class PromptForgeProvider {
           return;
         }
 
+        if (msg.type === "refreshModels") {
+          const models = await listModels();
+          post({ type: "models", models: models.length ? models : [cfg().model], defaultModel: cfg().model });
+          return;
+        }
+
         if (msg.type === "clearHistory") {
           await this.clearHistory();
           post({ type: "history", history: [] });
@@ -457,7 +472,14 @@ class PromptForgeProvider {
   setPrompt(text) {
     if (this.view) {
       this.view.show && this.view.show(true);
-      this.view.webview.postMessage({ type: "setPrompt", text });
+      if (this.ready) {
+        this.view.webview.postMessage({ type: "setPrompt", text });
+      } else {
+        // Webview not finished loading yet; deliver once it signals 'ready'.
+        this.pendingPrompt = text;
+      }
+    } else {
+      this.pendingPrompt = text;
     }
   }
 
@@ -521,7 +543,7 @@ class PromptForgeProvider {
   .hist .t { color: var(--vscode-descriptionForeground); font-size:10px; }
 </style></head>
 <body>
-  <p class="intro">Turns a rough <b>coding prompt</b> into an optimized one you can paste into any AI model. Tuned for software work, scored & improved locally — nothing leaves your machine.</p>
+  <p class="intro">Turns a rough <b>coding prompt</b> into an optimized one you can paste into any AI model. Tuned for software work, scored &amp; improved locally — nothing leaves your machine.</p>
 
   <label for="template">Start from a template (optional)</label>
   <select id="template"></select>
@@ -532,7 +554,7 @@ class PromptForgeProvider {
   <textarea id="goal" rows="2" placeholder="e.g. a typed TypeScript util with tests, no dependencies"></textarea>
   <label for="target">Optimize for &amp; open in</label>
   <select id="target"></select>
-  <label for="model">Local AI that does the work <span class="hint">(scores & rewrites, on your machine)</span></label>
+  <label for="model">Local AI that does the work <span class="hint">(scores &amp; rewrites, on your machine)</span></label>
   <select id="model"></select>
   <div class="row">
     <label class="check"><input type="checkbox" id="run"> Also preview a sample answer on local AI <span class="hint">(writes an actual answer — usually leave off)</span></label>
@@ -624,6 +646,13 @@ class PromptForgeProvider {
     $('copyOpen').textContent = TARGETS[t] ? ('🚀 Copy & open ' + t) : '🚀 Copy';
   }
 
+  // Single lock so only one model operation runs at a time.
+  function setBusy(b) {
+    $('go').disabled = b;
+    $('tokensave').disabled = b;
+    document.querySelectorAll('.chip[data-style]').forEach(c => c.disabled = b);
+  }
+
   vscode.postMessage({ type: 'ready' });
 
   window.addEventListener('message', (e) => {
@@ -641,12 +670,17 @@ class PromptForgeProvider {
     } else if (m.type === 'status') {
       $('status').style.display = 'block'; $('status').textContent = m.status;
     } else if (m.type === 'error') {
-      $('go').disabled = false; $('status').style.display = 'none';
+      setBusy(false); $('status').style.display = 'none';
       $('err').textContent = 'Error: ' + m.error;
     } else if (m.type === 'result') {
       last = m.result; render(m.result);
     } else if (m.type === 'reoptimized') {
       applyReoptimized(m);
+    } else if (m.type === 'models') {
+      const cur = $('model').value;
+      $('model').innerHTML = m.models.map(x => '<option>' + esc(x) + '</option>').join('');
+      if (m.models.includes(cur)) $('model').value = cur;
+      else if (m.defaultModel && m.models.includes(m.defaultModel)) $('model').value = m.defaultModel;
     } else if (m.type === 'history') {
       history = m.history || []; renderHistory();
     } else if (m.type === 'tip') {
@@ -655,6 +689,7 @@ class PromptForgeProvider {
   });
 
   $('target').onchange = syncOpenBtn;
+  $('model').onfocus = () => vscode.postMessage({ type: 'refreshModels' });
 
   function bullets(id, arr) {
     $(id).innerHTML = (arr && arr.length) ? arr.map(x => '<li>' + esc(x) + '</li>').join('') : '<li class="muted">—</li>';
@@ -700,6 +735,7 @@ class PromptForgeProvider {
   }
 
   function renderScores(d) {
+    if (!d || !d.originalScore) return;
     $('origTotal').textContent = d.originalScore.total;
     $('origTotal').style.color = color(d.originalScore.total / 100);
     if (d.optimizedScore) {
@@ -722,7 +758,7 @@ class PromptForgeProvider {
   }
 
   function render(d) {
-    $('go').disabled = false; $('status').style.display = 'none'; $('err').textContent = '';
+    setBusy(false); $('status').style.display = 'none'; $('err').textContent = '';
     curStyle = d.style || 'Balanced';
     setStyleChips(curStyle);
     $('optimized').textContent = d.optimizedPrompt || '(none generated)';
@@ -740,7 +776,7 @@ class PromptForgeProvider {
   }
 
   function applyReoptimized(m) {
-    $('go').disabled = false; $('tokensave').disabled = false; $('status').style.display = 'none';
+    setBusy(false); $('status').style.display = 'none';
     if (!m.optimizedPrompt) { $('err').textContent = 'Rewrite came back empty — kept the previous prompt.'; return; }
     if (last) {
       last.optimizedPrompt = m.optimizedPrompt; last.changes = m.changes; last.optimizedScore = m.optimizedScore;
@@ -753,12 +789,15 @@ class PromptForgeProvider {
     setTokenMeta();
     if (last) renderScores(last);
     $('diff').style.display = 'none'; $('difftoggle').textContent = '🔍 Show diff';
+    // The local preview belonged to the previous prompt — it's now stale, so hide it.
+    $('outwrap').style.display = 'none';
   }
 
   // ---- word-level diff (original prompt vs optimized) ----
   function diffWords(a, b) {
     const A = a.split(/(\\s+)/), B = b.split(/(\\s+)/);
     const n = A.length, mm = B.length;
+    if (n > 1500 || mm > 1500) return esc(b) + '\\n\\n(prompt too long for a word diff)';
     const dp = Array.from({length:n+1}, () => new Array(mm+1).fill(0));
     for (let i=n-1;i>=0;i--) for (let j=mm-1;j>=0;j--)
       dp[i][j] = A[i]===B[j] ? dp[i+1][j+1]+1 : Math.max(dp[i+1][j], dp[i][j+1]);
@@ -786,7 +825,7 @@ class PromptForgeProvider {
     c.onclick = () => {
       if (!last) return;
       curStyle = c.getAttribute('data-style'); setStyleChips(curStyle);
-      $('go').disabled = true; $('status').style.display = 'block'; $('status').textContent = 'Rewriting…';
+      setBusy(true); $('err').textContent = ''; $('status').style.display = 'block'; $('status').textContent = 'Rewriting…';
       vscode.postMessage({ type: 'reoptimize', model: $('model').value, prompt: last.originalPrompt,
         goal: last.goal || $('goal').value, target: $('target').value, style: curStyle });
     };
@@ -795,8 +834,9 @@ class PromptForgeProvider {
   $('tokensave').onclick = () => {
     if (!last) return;
     // Always compress the full optimized prompt (stable baseline), never the already-compressed text.
-    const source = last.baseOptimized || last.optimizedPrompt || $('optimized').textContent;
-    $('go').disabled = true; $('tokensave').disabled = true;
+    const source = (last.baseOptimized || last.optimizedPrompt || '').trim();
+    if (!source) { $('err').textContent = 'Nothing to compress yet — forge a prompt first.'; return; }
+    setBusy(true); $('err').textContent = '';
     $('status').style.display = 'block'; $('status').textContent = 'Token saver…';
     vscode.postMessage({ type: 'tokenSave', model: $('model').value, text: source, goal: last.goal || $('goal').value });
   };
@@ -805,7 +845,7 @@ class PromptForgeProvider {
     const prompt = $('prompt').value.trim();
     $('err').textContent = '';
     if (!prompt) { $('err').textContent = 'Paste a prompt first.'; return; }
-    $('go').disabled = true; $('status').style.display = 'block'; $('status').textContent = 'Working…';
+    setBusy(true); $('status').style.display = 'block'; $('status').textContent = 'Working…';
     vscode.postMessage({ type: 'analyze', prompt, goal: $('goal').value, model: $('model').value,
       target: $('target').value, style: curStyle, runOutput: $('run').checked });
   };
@@ -816,7 +856,7 @@ class PromptForgeProvider {
     $('run').checked = false;
     $('err').textContent = ''; $('status').style.display = 'none';
     $('results').style.display = 'none';
-    $('go').disabled = false;
+    setBusy(false);
     last = null; curStyle = 'Balanced';
     $('prompt').focus();
   };
