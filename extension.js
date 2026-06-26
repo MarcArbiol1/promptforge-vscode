@@ -532,6 +532,7 @@ class PromptForgeProvider {
   </div>
   <div class="row">
     <button id="go">🔨 Forge it</button>
+    <button id="newprompt" class="secondary">🆕 New prompt</button>
   </div>
   <div id="status"></div>
   <div id="err"></div>
@@ -787,6 +788,17 @@ class PromptForgeProvider {
     $('go').disabled = true; $('status').style.display = 'block'; $('status').textContent = 'Working…';
     vscode.postMessage({ type: 'analyze', prompt, goal: $('goal').value, model: $('model').value,
       target: $('target').value, style: curStyle, runOutput: $('run').checked });
+  };
+
+  $('newprompt').onclick = () => {
+    $('prompt').value = ''; $('goal').value = '';
+    $('template').selectedIndex = 0;
+    $('run').checked = false;
+    $('err').textContent = ''; $('status').style.display = 'none';
+    $('results').style.display = 'none';
+    $('go').disabled = false;
+    last = null; curStyle = 'Balanced';
+    $('prompt').focus();
   };
 
   $('copy').onclick = () => vscode.postMessage({ type: 'copy', text: $('optimized').textContent });
