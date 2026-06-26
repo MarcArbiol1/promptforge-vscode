@@ -2,7 +2,7 @@
   "name": "promptforge",
   "displayName": "PromptForge",
   "description": "Score and optimize your prompts with your own local AI (Ollama / Gemma). Paste a prompt, get a 0-100 score, and a better rewrite — without leaving your editor.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "publisher": "marc",
   "license": "MIT",
   "engines": {
@@ -45,6 +45,19 @@
         "title": "PromptForge: Open panel"
       }
     ],
+    "keybindings": [
+      {
+        "command": "promptforge.focus",
+        "key": "ctrl+alt+p",
+        "mac": "cmd+alt+p"
+      },
+      {
+        "command": "promptforge.forgeSelection",
+        "key": "ctrl+alt+o",
+        "mac": "cmd+alt+o",
+        "when": "editorHasSelection"
+      }
+    ],
     "menus": {
       "editor/context": [
         {
@@ -66,6 +79,12 @@
           "type": "string",
           "default": "gemma3:4b",
           "description": "Default model to use for scoring and optimizing."
+        },
+        "promptforge.customTargets": {
+          "type": "object",
+          "default": {},
+          "description": "Extra target models for the 'Copy & open' button, as a name → URL map. Example: {\"My local UI\": \"http://localhost:3000\"}",
+          "additionalProperties": { "type": "string" }
         }
       }
     }

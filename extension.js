@@ -4,6 +4,18 @@
 const vscode = require("vscode");
 const http = require("http");
 
+const HISTORY_KEY = "promptforge.history";
+const HISTORY_MAX = 25;
+
+const BUILTIN_TARGETS = {
+  ChatGPT: "https://chatgpt.com/",
+  Claude: "https://claude.ai/new",
+  Gemini: "https://gemini.google.com/app",
+  Perplexity: "https://www.perplexity.ai/",
+  Grok: "https://grok.com/",
+  "Any model": "",
+};
+
 // ----------------------------- Ollama plumbing ----------------------------- //
 
 function cfg() {
@@ -11,7 +23,20 @@ function cfg() {
   return {
     url: c.get("ollamaUrl", "http://localhost:11434"),
     model: c.get("model", "gemma3:4b"),
+    customTargets: c.get("customTargets", {}) || {},
   };
+}
+
+function targets() {
+  const custom = cfg().customTargets;
+  const merged = {};
+  for (const [k, v] of Object.entries(BUILTIN_TARGETS)) merged[k] = v;
+  for (const [k, v] of Object.entries(custom)) if (k) merged[k] = v;
+  // keep "Any model" last
+  const any = merged["Any model"];
+  delete merged["Any model"];
+  merged["Any model"] = any || "";
+  return merged;
 }
 
 function httpJson(method, urlStr, bodyObj) {
@@ -97,10 +122,29 @@ const RUBRIC = [
   ["role_and_tone", "Does it set a useful role, audience, or tone when helpful?"],
 ];
 
+const STYLE_INSTRUCTIONS = {
+  Balanced: "Aim for a well-rounded prompt: clear, specific, and complete without being bloated.",
+  Concise: "Make the prompt as short and direct as possible while keeping every essential instruction.",
+  Detailed: "Make the prompt thorough: add helpful context, explicit constraints, edge cases, and a clear output spec.",
+  "Step-by-step": "Instruct the target model to reason step by step and structure its work into clear stages before the final answer.",
+};
+
 function goalBlock(goal) {
   goal = (goal || "").trim();
   if (!goal) return "The user did not state a specific goal; infer it from the prompt.";
   return 'The user\'s desired result / goal is:\n"""\n' + goal + '\n"""';
+}
+
+function targetBlock(target) {
+  target = (target || "").trim();
+  if (!target || target === "Any model") {
+    return "The optimized prompt will be pasted into a capable general-purpose AI model.";
+  }
+  return (
+    "The optimized prompt will be pasted into " + target + ". Tailor wording, " +
+    "structure, and any formatting conventions to get the best results specifically " +
+    "from " + target + "."
+  );
 }
 
 function judgeTemplate(prompt, goal) {
@@ -126,23 +170,14 @@ Respond ONLY with JSON in exactly this shape:
 }`;
 }
 
-function targetBlock(target) {
-  target = (target || "").trim();
-  if (!target || target === "Any model") {
-    return "The optimized prompt will be pasted into a capable general-purpose AI model.";
-  }
-  return (
-    "The optimized prompt will be pasted into " + target + ". Tailor wording, " +
-    "structure, and any formatting conventions to get the best results specifically " +
-    "from " + target + "."
-  );
-}
-
-function optimizeTemplate(prompt, goal, target) {
+function optimizeTemplate(prompt, goal, target, style) {
+  const styleInstr = STYLE_INSTRUCTIONS[style] || STYLE_INSTRUCTIONS.Balanced;
   return `You are an expert prompt engineer. Rewrite the user's prompt so a language model
 will produce the best possible result.
 
 ${targetBlock(target)}
+
+Style for this rewrite: ${styleInstr}
 
 Keep the user's original intent. Improve it by: making the task explicit, adding helpful
 structure and constraints, specifying the output format, and removing ambiguity. Do NOT
@@ -162,12 +197,87 @@ Respond ONLY with JSON in exactly this shape:
 }`;
 }
 
-// ------------------------------- Analysis ---------------------------------- //
+function tokenSaveTemplate(prompt) {
+  return `You are a prompt-compression expert. Rewrite the prompt below to use as FEW tokens
+as possible while preserving its full meaning and every important instruction.
 
-async function analyze({ prompt, goal, model, target, runOutput }, onProgress) {
+Rules:
+- Remove filler, redundancy, politeness, and obvious words.
+- Keep all concrete constraints, the task, and the output format.
+- Use terse, telegraphic phrasing where it does not lose meaning.
+- Do NOT answer the prompt — only compress it.
+
+PROMPT TO COMPRESS:
+"""
+${prompt}
+"""
+
+Respond ONLY with JSON in exactly this shape:
+{
+  "optimized_prompt": "the compressed prompt, ready to copy and paste",
+  "changes": ["short bullet naming what you trimmed"]
+}`;
+}
+
+function explainTemplate(prompt, dimension) {
+  const label = dimension.replace(/_/g, " ");
+  return `You are a prompt-engineering coach. In ONE short, concrete sentence, tell the user
+how to improve the "${label}" of this prompt. Be specific and actionable.
+
+PROMPT:
+"""
+${prompt}
+"""
+
+Respond ONLY with JSON: {"tip": "one actionable sentence"}`;
+}
+
+// ------------------------------- Core ops ---------------------------------- //
+
+function cleanScores(raw) {
+  const scores = raw.scores || {};
+  const clean = {};
+  let total = 0;
+  for (const [k] of RUBRIC) {
+    let v = Number(scores[k]);
+    if (!isFinite(v)) v = 0;
+    v = Math.max(0, Math.min(20, Math.round(v)));
+    clean[k] = v;
+    total += v;
+  }
+  return {
+    scores: clean,
+    total,
+    strengths: raw.strengths || [],
+    weaknesses: raw.weaknesses || [],
+    summary: raw.summary || "",
+  };
+}
+
+async function scorePrompt(model, prompt, goal) {
+  const judged = extractJson(
+    await ollamaGenerate(model, judgeTemplate(prompt, goal), { forceJson: true, temperature: 0.2 })
+  );
+  return cleanScores(judged);
+}
+
+async function optimizePrompt(model, prompt, goal, target, style) {
+  const out = extractJson(
+    await ollamaGenerate(model, optimizeTemplate(prompt, goal, target, style), {
+      forceJson: true,
+      temperature: 0.5,
+    })
+  );
+  return {
+    optimizedPrompt: (out.optimized_prompt || "").trim(),
+    changes: out.changes || [],
+  };
+}
+
+async function analyze({ prompt, goal, model, target, style, runOutput }, onProgress) {
   prompt = (prompt || "").trim();
   if (!prompt) throw new Error("Empty prompt.");
-  const result = { model };
+  const result = { model, target, style: style || "Balanced", goal: goal || "" };
 
   if (runOutput) {
     onProgress && onProgress("Running your prompt…");
@@ -179,31 +289,18 @@ async function analyze({ prompt, goal, model, target, runOutput }, onProgress) {
   }
 
   onProgress && onProgress("Scoring your prompt…");
-  const judged = extractJson(
-    await ollamaGenerate(model, judgeTemplate(prompt, goal), { forceJson: true, temperature: 0.2 })
-  );
-  const scores = judged.scores || {};
-  const clean = {};
-  let total = 0;
-  for (const [k] of RUBRIC) {
-    let v = Number(scores[k]);
-    if (!isFinite(v)) v = 0;
-    v = Math.max(0, Math.min(20, Math.round(v)));
-    clean[k] = v;
-    total += v;
-  }
-  result.scores = clean;
-  result.total = total;
-  result.strengths = judged.strengths || [];
-  result.weaknesses = judged.weaknesses || [];
-  result.summary = judged.summary || "";
+  result.originalScore = await scorePrompt(model, prompt, goal);
 
   onProgress && onProgress("Optimizing your prompt…");
-  const optimized = extractJson(
-    await ollamaGenerate(model, optimizeTemplate(prompt, goal, target), { forceJson: true, temperature: 0.5 })
-  );
-  result.optimizedPrompt = (optimized.optimized_prompt || "").trim();
-  result.changes = optimized.changes || [];
+  const opt = await optimizePrompt(model, prompt, goal, target, result.style);
+  result.optimizedPrompt = opt.optimizedPrompt;
+  result.changes = opt.changes;
+  result.originalPrompt = prompt;
+
+  if (result.optimizedPrompt) {
+    onProgress && onProgress("Re-scoring the optimized prompt…");
+    result.optimizedScore = await scorePrompt(model, result.optimizedPrompt, goal);
+  }
 
   if (runOutput && result.optimizedPrompt) {
     onProgress && onProgress("Running the optimized prompt…");
@@ -224,54 +321,128 @@ class PromptForgeProvider {
     this.view = null;
   }
 
+  history() {
+    return this.context.globalState.get(HISTORY_KEY, []);
+  }
+
+  async pushHistory(entry) {
+    const list = this.history().filter((h) => h.originalPrompt !== entry.originalPrompt);
+    list.unshift(entry);
+    await this.context.globalState.update(HISTORY_KEY, list.slice(0, HISTORY_MAX));
+  }
+
+  async clearHistory() {
+    await this.context.globalState.update(HISTORY_KEY, []);
+  }
+
   resolveWebviewView(webviewView) {
     this.view = webviewView;
     webviewView.webview.options = { enableScripts: true };
     webviewView.webview.html = this.html();
+    const post = (m) => webviewView.webview.postMessage(m);
 
     webviewView.webview.onDidReceiveMessage(async (msg) => {
-      if (msg.type === "ready") {
-        const models = await listModels();
-        webviewView.webview.postMessage({
-          type: "models",
-          models: models.length ? models : [cfg().model],
-          defaultModel: cfg().model,
-        });
-        return;
-      }
-      if (msg.type === "analyze") {
-        try {
-          const res = await analyze(msg, (status) =>
-            webviewView.webview.postMessage({ type: "status", status })
+      try {
+        if (msg.type === "ready") {
+          const models = await listModels();
+          post({
+            type: "init",
+            models: models.length ? models : [cfg().model],
+            defaultModel: cfg().model,
+            targets: targets(),
+            history: this.history(),
+          });
+          return;
+        }
+
+        if (msg.type === "analyze") {
+          const res = await analyze(msg, (status) => post({ type: "status", status }));
+          await this.pushHistory({
+            originalPrompt: res.originalPrompt,
+            goal: res.goal,
+            target: res.target,
+            style: res.style,
+            optimizedPrompt: res.optimizedPrompt,
+            changes: res.changes,
+            originalScore: res.originalScore,
+            optimizedScore: res.optimizedScore,
+          });
+          post({ type: "result", result: res });
+          post({ type: "history", history: this.history() });
+          return;
+        }
+
+        if (msg.type === "reoptimize") {
+          post({ type: "status", status: "Rewriting (" + msg.style + ")…" });
+          const opt = await optimizePrompt(msg.model, msg.prompt, msg.goal, msg.target, msg.style);
+          let score = null;
+          if (opt.optimizedPrompt) {
+            post({ type: "status", status: "Re-scoring…" });
+            score = await scorePrompt(msg.model, opt.optimizedPrompt, msg.goal);
+          }
+          post({ type: "reoptimized", optimizedPrompt: opt.optimizedPrompt, changes: opt.changes, optimizedScore: score });
+          return;
+        }
+
+        if (msg.type === "tokenSave") {
+          post({ type: "status", status: "Compressing for fewer tokens…" });
+          const out = extractJson(
+            await ollamaGenerate(msg.model, tokenSaveTemplate(msg.text), { forceJson: true, temperature: 0.3 })
           );
-          webviewView.webview.postMessage({ type: "result", result: res });
-        } catch (e) {
-          webviewView.webview.postMessage({ type: "error", error: e.message });
+          const compressed = (out.optimized_prompt || "").trim();
+          let score = null;
+          if (compressed) {
+            post({ type: "status", status: "Re-scoring…" });
+            score = await scorePrompt(msg.model, compressed, msg.goal);
+          }
+          post({ type: "reoptimized", optimizedPrompt: compressed, changes: out.changes || [], optimizedScore: score });
+          return;
         }
-        return;
-      }
-      if (msg.type === "copy") {
-        await vscode.env.clipboard.writeText(msg.text || "");
-        vscode.window.showInformationMessage("PromptForge: optimized prompt copied.");
-        return;
-      }
-      if (msg.type === "copyOpen") {
-        await vscode.env.clipboard.writeText(msg.text || "");
-        if (msg.url) await vscode.env.openExternal(vscode.Uri.parse(msg.url));
-        vscode.window.showInformationMessage(
-          "PromptForge: prompt copied — paste it (Cmd/Ctrl+V) in the opened tab."
-        );
-        return;
-      }
-      if (msg.type === "insert") {
-        const editor = vscode.window.activeTextEditor;
-        if (editor) {
-          editor.edit((b) => b.insert(editor.selection.active, msg.text || ""));
-          vscode.window.showInformationMessage("PromptForge: inserted into editor.");
-        } else {
-          vscode.window.showWarningMessage("PromptForge: open a file to insert into.");
+
+        if (msg.type === "explain") {
+          const out = extractJson(
+            await ollamaGenerate(msg.model, explainTemplate(msg.prompt, msg.dimension), {
+              forceJson: true,
+              temperature: 0.3,
+            })
+          );
+          post({ type: "tip", dimension: msg.dimension, tip: out.tip || "No tip available." });
+          return;
         }
-        return;
+
+        if (msg.type === "copy") {
+          await vscode.env.clipboard.writeText(msg.text || "");
+          vscode.window.showInformationMessage("PromptForge: optimized prompt copied.");
+          return;
+        }
+
+        if (msg.type === "copyOpen") {
+          await vscode.env.clipboard.writeText(msg.text || "");
+          if (msg.url) await vscode.env.openExternal(vscode.Uri.parse(msg.url));
+          vscode.window.showInformationMessage(
+            "PromptForge: prompt copied — paste it (Cmd/Ctrl+V) in the opened tab."
+          );
+          return;
+        }
+
+        if (msg.type === "insert") {
+          const editor = vscode.window.activeTextEditor;
+          if (editor) {
+            editor.edit((b) => b.insert(editor.selection.active, msg.text || ""));
+            vscode.window.showInformationMessage("PromptForge: inserted into editor.");
+          } else {
+            vscode.window.showWarningMessage("PromptForge: open a file to insert into.");
+          }
+          return;
+        }
+
+        if (msg.type === "clearHistory") {
+          await this.clearHistory();
+          post({ type: "history", history: [] });
+          return;
+        }
+      } catch (e) {
+        post({ type: "error", error: e.message });
       }
     });
   }
@@ -306,30 +477,48 @@ class PromptForgeProvider {
     border: 0; padding: 7px 12px; border-radius: 4px; cursor: pointer; font-size: 12px;
   }
   button.secondary { background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); }
+  button.chip { background: var(--vscode-input-background); color: var(--vscode-foreground);
+    border:1px solid var(--vscode-input-border, var(--vscode-descriptionForeground)); padding:4px 9px; font-size:11px; }
+  button.chip.active { background: var(--vscode-button-background); color: var(--vscode-button-foreground); border-color: transparent; }
   button:disabled { opacity:.5; cursor: wait; }
   .check { display:flex; align-items:flex-start; gap:6px; font-size:12px; color: var(--vscode-descriptionForeground); }
   .check input { width:auto; margin-top:2px; }
   .hint { opacity:.7; }
   .intro { font-size:12px; color: var(--vscode-descriptionForeground); margin: 2px 0 12px; line-height:1.5; }
   #results { display:none; }
-  .bigscore { font-size: 34px; font-weight: 800; }
-  .bigscore small { font-size: 14px; color: var(--vscode-descriptionForeground); font-weight:600; }
-  .bar { display:grid; grid-template-columns: 90px 1fr 38px; align-items:center; gap:8px; margin:4px 0; }
-  .bar .name { font-size:11px; color: var(--vscode-descriptionForeground); text-transform:capitalize; }
+  .bigscore { font-size: 30px; font-weight: 800; }
+  .bigscore small { font-size: 13px; color: var(--vscode-descriptionForeground); font-weight:600; }
+  .delta { font-size: 12px; margin-left:8px; font-weight:700; }
+  .arrow { font-size: 20px; font-weight:800; }
+  .bar { display:grid; grid-template-columns: 86px 1fr 30px; align-items:center; gap:8px; margin:4px 0; cursor:pointer; }
+  .bar .name { font-size:11px; color: var(--vscode-descriptionForeground); text-transform:capitalize; text-decoration: underline dotted; }
   .track { background: var(--vscode-input-background); border-radius:999px; height:7px; overflow:hidden; }
   .fill { height:100%; }
   .bar .val { font-size:11px; text-align:right; color: var(--vscode-descriptionForeground); }
+  .tip { font-size:11px; color: var(--vscode-foreground); background: var(--vscode-input-background);
+    border-left:2px solid var(--good); padding:5px 8px; margin:4px 0 6px; border-radius:3px; }
   ul { margin:4px 0; padding-left:18px; font-size:12px; }
   li { margin:3px 0; }
   .pre { background: var(--vscode-textCodeBlock-background, var(--vscode-input-background));
     border:1px solid var(--vscode-input-border, transparent); border-radius:4px; padding:8px;
     white-space: pre-wrap; word-break: break-word; font-size:12px; max-height:240px; overflow:auto; }
+  .meta { font-size:11px; color: var(--vscode-descriptionForeground); margin:4px 0; }
   .muted { color: var(--vscode-descriptionForeground); font-size:12px; }
+  .add { background: rgba(74,222,128,.25); }
+  del { background: rgba(248,113,113,.25); text-decoration: line-through; }
   #status { color: var(--vscode-descriptionForeground); font-size:12px; margin-top:8px; display:none; }
   #err { color: var(--bad); font-size:12px; margin-top:8px; }
+  .hist { font-size:12px; padding:6px 8px; border:1px solid var(--vscode-input-border, transparent);
+    border-radius:4px; margin:4px 0; cursor:pointer; background: var(--vscode-input-background); }
+  .hist:hover { outline:1px solid var(--vscode-focusBorder); }
+  .hist .t { color: var(--vscode-descriptionForeground); font-size:10px; }
 </style></head>
 <body>
   <p class="intro">Turns a rough prompt into an <b>optimized prompt</b> you can paste into any model. Scored & improved locally — nothing leaves your machine.</p>
+
+  <label for="template">Start from a template (optional)</label>
+  <select id="template"></select>
+
   <label for="prompt">Your prompt</label>
   <textarea id="prompt" rows="5" placeholder="Paste the rough prompt you want to improve…"></textarea>
   <label for="goal">What result are you seeking? (optional)</label>
@@ -349,55 +538,93 @@ class PromptForgeProvider {
 
   <div id="results">
     <h2>✨ Optimized prompt — copy this into your model</h2>
+    <div class="row" style="gap:6px">
+      <button class="chip" data-style="Balanced">Balanced</button>
+      <button class="chip" data-style="Concise">Concise</button>
+      <button class="chip" data-style="Detailed">Detailed</button>
+      <button class="chip" data-style="Step-by-step">Step-by-step</button>
+    </div>
     <div class="pre" id="optimized"></div>
+    <div class="meta" id="tokmeta"></div>
     <div class="row">
       <button id="copyOpen">🚀 Copy &amp; open</button>
       <button id="copy" class="secondary">📋 Copy</button>
       <button id="insert" class="secondary">Insert</button>
     </div>
-    <h2>What changed</h2><ul id="changes"></ul>
-    <h2>Score of your original prompt</h2>
-    <div class="row" style="align-items:flex-start">
-      <div class="bigscore"><span id="total">0</span><small>/100</small></div>
-      <div style="flex:1" id="bars"></div>
+    <div class="row" style="gap:6px">
+      <button id="tokensave" class="secondary">🪙 Token saver</button>
+      <button id="difftoggle" class="secondary">🔍 Show diff</button>
     </div>
+    <div class="pre" id="diff" style="display:none"></div>
+    <h2>What changed</h2><ul id="changes"></ul>
+
+    <h2>Score: original → optimized</h2>
+    <div class="row" style="align-items:center">
+      <div class="bigscore"><span id="origTotal">0</span><small>/100</small></div>
+      <span class="arrow">→</span>
+      <div class="bigscore"><span id="optTotal">—</span><small>/100</small></div>
+      <span class="delta" id="delta"></span>
+    </div>
+    <div id="bars"></div>
+    <p class="muted hint">Tip: click a dimension to get advice on improving it.</p>
     <p class="muted" id="summary"></p>
     <h2>✅ Strengths</h2><ul id="strengths"></ul>
     <h2>⚠️ Weaknesses</h2><ul id="weaknesses"></ul>
+
     <div id="outwrap">
       <h2>Local preview — your prompt</h2><div class="pre" id="origOut"></div>
       <h2>Local preview — optimized prompt</h2><div class="pre" id="optOut"></div>
     </div>
   </div>
 
+  <h2>History <button id="clearHist" class="chip" style="float:right">clear</button></h2>
+  <div id="history"></div>
+
 <script>
   const vscode = acquireVsCodeApi();
   const $ = (id) => document.getElementById(id);
   const color = (p) => p >= 0.75 ? 'var(--good)' : p >= 0.5 ? 'var(--mid)' : 'var(--bad)';
+  const esc = (s) => String(s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+  const estTokens = (s) => Math.max(0, Math.ceil((s || '').length / 4));
 
-  const TARGETS = {
-    'ChatGPT': 'https://chatgpt.com/',
-    'Claude':  'https://claude.ai/new',
-    'Gemini':  'https://gemini.google.com/app',
-    'Perplexity': 'https://www.perplexity.ai/',
-    'Grok':    'https://grok.com/',
-    'Any model': ''
+  let TARGETS = { 'Any model': '' };
+  let history = [];
+  let last = null;       // last full result (for re-optimize context)
+  let curStyle = 'Balanced';
+
+  const TEMPLATES = {
+    '— none —': { prompt: '', goal: '' },
+    'Professional email': { prompt: 'Write a professional email about ', goal: 'a clear, polite, persuasive email' },
+    'Summarize text': { prompt: 'Summarize the following text:\\n\\n', goal: 'a concise, faithful summary with key points' },
+    'Code review': { prompt: 'Review this code and suggest improvements:\\n\\n', goal: 'actionable feedback on bugs, clarity, and performance' },
+    'Explain like I\\'m 5': { prompt: 'Explain the following concept simply: ', goal: 'a clear explanation a beginner can understand' },
+    'Extract structured data': { prompt: 'Extract the key fields from this text as JSON:\\n\\n', goal: 'valid JSON with the important fields' },
+    'Brainstorm ideas': { prompt: 'Brainstorm creative ideas for ', goal: 'a diverse list of original, practical ideas' },
   };
-  $('target').innerHTML = Object.keys(TARGETS).map(t => '<option>' + t + '</option>').join('');
+
+  $('template').innerHTML = Object.keys(TEMPLATES).map(t => '<option>' + esc(t) + '</option>').join('');
+  $('template').onchange = () => {
+    const t = TEMPLATES[$('template').value];
+    if (t && (t.prompt || t.goal)) { $('prompt').value = t.prompt; $('goal').value = t.goal; $('prompt').focus(); }
+  };
+
   function syncOpenBtn() {
     const t = $('target').value;
     $('copyOpen').textContent = TARGETS[t] ? ('🚀 Copy & open ' + t) : '🚀 Copy';
   }
-  $('target').onchange = syncOpenBtn;
-  syncOpenBtn();
 
   vscode.postMessage({ type: 'ready' });
 
   window.addEventListener('message', (e) => {
     const m = e.data;
-    if (m.type === 'models') {
-      $('model').innerHTML = m.models.map(x => '<option>' + x + '</option>').join('');
+    if (m.type === 'init') {
+      $('model').innerHTML = m.models.map(x => '<option>' + esc(x) + '</option>').join('');
       if (m.defaultModel && m.models.includes(m.defaultModel)) $('model').value = m.defaultModel;
+      TARGETS = m.targets || TARGETS;
+      $('target').innerHTML = Object.keys(TARGETS).map(t => '<option>' + esc(t) + '</option>').join('');
+      syncOpenBtn();
+      history = m.history || [];
+      renderHistory();
     } else if (m.type === 'setPrompt') {
       $('prompt').value = m.text;
     } else if (m.type === 'status') {
@@ -406,28 +633,92 @@ class PromptForgeProvider {
       $('go').disabled = false; $('status').style.display = 'none';
       $('err').textContent = 'Error: ' + m.error;
     } else if (m.type === 'result') {
-      render(m.result);
+      last = m.result; render(m.result);
+    } else if (m.type === 'reoptimized') {
+      applyReoptimized(m);
+    } else if (m.type === 'history') {
+      history = m.history || []; renderHistory();
+    } else if (m.type === 'tip') {
+      showTip(m.dimension, m.tip);
     }
   });
+
+  $('target').onchange = syncOpenBtn;
 
   function bullets(id, arr) {
     $(id).innerHTML = (arr && arr.length) ? arr.map(x => '<li>' + esc(x) + '</li>').join('') : '<li class="muted">—</li>';
   }
-  function esc(s) { return String(s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
+
+  function renderBars(scores) {
+    $('bars').innerHTML = Object.entries(scores).map(([k, v]) => {
+      const p = v / 20;
+      return '<div class="bar" data-dim="' + k + '"><span class="name">' + k.replace(/_/g,' ') +
+        '</span><div class="track"><div class="fill" style="width:' + (p*100) + '%;background:' + color(p) +
+        '"></div></div><span class="val">' + v + '/20</span></div><div class="tip" id="tip_' + k + '" style="display:none"></div>';
+    }).join('');
+    document.querySelectorAll('.bar').forEach(b => {
+      b.onclick = () => {
+        const dim = b.getAttribute('data-dim');
+        const el = $('tip_' + dim);
+        if (el.dataset.loaded) { el.style.display = el.style.display === 'none' ? 'block' : 'none'; return; }
+        el.style.display = 'block'; el.textContent = 'Thinking…';
+        vscode.postMessage({ type: 'explain', model: $('model').value, prompt: last ? last.originalPrompt : $('prompt').value, dimension: dim });
+      };
+    });
+  }
+  function showTip(dim, tip) {
+    const el = $('tip_' + dim);
+    if (el) { el.textContent = '💡 ' + tip; el.dataset.loaded = '1'; el.style.display = 'block'; }
+  }
+
+  function setTokenMeta() {
+    const opt = $('optimized').textContent;
+    const orig = last ? last.originalPrompt : '';
+    const o = estTokens(orig), n = estTokens(opt);
+    let s = '~' + n + ' tokens';
+    if (orig) {
+      const d = n - o; const pct = o ? Math.round(d / o * 100) : 0;
+      s = '~' + o + ' → ~' + n + ' tokens (' + (d >= 0 ? '+' : '') + pct + '%)';
+    }
+    $('tokmeta').textContent = s;
+  }
+
+  function setStyleChips(style) {
+    document.querySelectorAll('.chip[data-style]').forEach(c =>
+      c.classList.toggle('active', c.getAttribute('data-style') === style));
+  }
+
+  function renderScores(d) {
+    $('origTotal').textContent = d.originalScore.total;
+    $('origTotal').style.color = color(d.originalScore.total / 100);
+    if (d.optimizedScore) {
+      $('optTotal').textContent = d.optimizedScore.total;
+      $('optTotal').style.color = color(d.optimizedScore.total / 100);
+      const delta = d.optimizedScore.total - d.originalScore.total;
+      $('delta').textContent = (delta >= 0 ? '▲ +' : '▼ ') + delta;
+      $('delta').style.color = delta >= 0 ? 'var(--good)' : 'var(--bad)';
+      renderBars(d.optimizedScore.scores);
+      $('summary').textContent = d.optimizedScore.summary || '';
+      bullets('strengths', d.optimizedScore.strengths);
+      bullets('weaknesses', d.optimizedScore.weaknesses);
+    } else {
+      $('optTotal').textContent = '—'; $('delta').textContent = '';
+      renderBars(d.originalScore.scores);
+      $('summary').textContent = d.originalScore.summary || '';
+      bullets('strengths', d.originalScore.strengths);
+      bullets('weaknesses', d.originalScore.weaknesses);
+    }
+  }
 
   function render(d) {
     $('go').disabled = false; $('status').style.display = 'none'; $('err').textContent = '';
-    $('total').textContent = d.total; $('total').style.color = color(d.total / 100);
-    $('bars').innerHTML = Object.entries(d.scores).map(([k, v]) => {
-      const p = v / 20;
-      return '<div class="bar"><span class="name">' + k.replace(/_/g,' ') +
-        '</span><div class="track"><div class="fill" style="width:' + (p*100) + '%;background:' + color(p) +
-        '"></div></div><span class="val">' + v + '/20</span></div>';
-    }).join('');
-    $('summary').textContent = d.summary || '';
-    bullets('strengths', d.strengths); bullets('weaknesses', d.weaknesses);
+    curStyle = d.style || 'Balanced';
+    setStyleChips(curStyle);
     $('optimized').textContent = d.optimizedPrompt || '(none generated)';
     bullets('changes', d.changes);
+    setTokenMeta();
+    renderScores(d);
+    $('diff').style.display = 'none'; $('difftoggle').textContent = '🔍 Show diff';
     if (d.originalOutput !== undefined || d.optimizedOutput !== undefined) {
       $('outwrap').style.display = 'block';
       $('origOut').textContent = d.originalOutput || '—';
@@ -436,16 +727,96 @@ class PromptForgeProvider {
     $('results').style.display = 'block';
   }
 
+  function applyReoptimized(m) {
+    $('go').disabled = false; $('status').style.display = 'none';
+    if (last) { last.optimizedPrompt = m.optimizedPrompt; last.changes = m.changes; last.optimizedScore = m.optimizedScore; }
+    $('optimized').textContent = m.optimizedPrompt || '(none generated)';
+    bullets('changes', m.changes);
+    setTokenMeta();
+    if (last) renderScores(last);
+    $('diff').style.display = 'none'; $('difftoggle').textContent = '🔍 Show diff';
+  }
+
+  // ---- word-level diff (original prompt vs optimized) ----
+  function diffWords(a, b) {
+    const A = a.split(/(\\s+)/), B = b.split(/(\\s+)/);
+    const n = A.length, mm = B.length;
+    const dp = Array.from({length:n+1}, () => new Array(mm+1).fill(0));
+    for (let i=n-1;i>=0;i--) for (let j=mm-1;j>=0;j--)
+      dp[i][j] = A[i]===B[j] ? dp[i+1][j+1]+1 : Math.max(dp[i+1][j], dp[i][j+1]);
+    let i=0,j=0,out='';
+    while (i<n && j<mm) {
+      if (A[i]===B[j]) { out += esc(A[i]); i++; j++; }
+      else if (dp[i+1][j] >= dp[i][j+1]) { out += '<del>'+esc(A[i])+'</del>'; i++; }
+      else { out += '<span class="add">'+esc(B[j])+'</span>'; j++; }
+    }
+    while (i<n) { out += '<del>'+esc(A[i++])+'</del>'; }
+    while (j<mm) { out += '<span class="add">'+esc(B[j++])+'</span>'; }
+    return out;
+  }
+
+  $('difftoggle').onclick = () => {
+    if ($('diff').style.display === 'none') {
+      if (!last) return;
+      $('diff').innerHTML = diffWords(last.originalPrompt || '', $('optimized').textContent || '');
+      $('diff').style.display = 'block'; $('difftoggle').textContent = '🔍 Hide diff';
+    } else { $('diff').style.display = 'none'; $('difftoggle').textContent = '🔍 Show diff'; }
+  };
+
+  // ---- style chips (re-optimize) ----
+  document.querySelectorAll('.chip[data-style]').forEach(c => {
+    c.onclick = () => {
+      if (!last) return;
+      curStyle = c.getAttribute('data-style'); setStyleChips(curStyle);
+      $('go').disabled = true; $('status').style.display = 'block'; $('status').textContent = 'Rewriting…';
+      vscode.postMessage({ type: 'reoptimize', model: $('model').value, prompt: last.originalPrompt,
+        goal: last.goal || $('goal').value, target: $('target').value, style: curStyle });
+    };
+  });
+
+  $('tokensave').onclick = () => {
+    if (!last) return;
+    $('go').disabled = true; $('status').style.display = 'block'; $('status').textContent = 'Token saver…';
+    vscode.postMessage({ type: 'tokenSave', model: $('model').value, text: $('optimized').textContent, goal: last.goal || $('goal').value });
+  };
+
   $('go').onclick = () => {
     const prompt = $('prompt').value.trim();
     $('err').textContent = '';
     if (!prompt) { $('err').textContent = 'Paste a prompt first.'; return; }
     $('go').disabled = true; $('status').style.display = 'block'; $('status').textContent = 'Working…';
-    vscode.postMessage({ type: 'analyze', prompt, goal: $('goal').value, model: $('model').value, target: $('target').value, runOutput: $('run').checked });
+    vscode.postMessage({ type: 'analyze', prompt, goal: $('goal').value, model: $('model').value,
+      target: $('target').value, style: curStyle, runOutput: $('run').checked });
   };
+
   $('copy').onclick = () => vscode.postMessage({ type: 'copy', text: $('optimized').textContent });
   $('copyOpen').onclick = () => vscode.postMessage({ type: 'copyOpen', text: $('optimized').textContent, url: TARGETS[$('target').value] });
   $('insert').onclick = () => vscode.postMessage({ type: 'insert', text: $('optimized').textContent });
+  $('clearHist').onclick = () => vscode.postMessage({ type: 'clearHistory' });
+
+  function renderHistory() {
+    if (!history.length) { $('history').innerHTML = '<p class="muted">No saved prompts yet.</p>'; return; }
+    $('history').innerHTML = history.map((h, i) => {
+      const sc = h.optimizedScore ? h.optimizedScore.total : (h.originalScore ? h.originalScore.total : '?');
+      return '<div class="hist" data-i="' + i + '"><div>' + esc((h.originalPrompt||'').slice(0,80)) +
+        '</div><div class="t">score ' + sc + '/100 · ' + esc(h.target||'') + '</div></div>';
+    }).join('');
+    document.querySelectorAll('.hist').forEach(el => {
+      el.onclick = () => {
+        const h = history[+el.getAttribute('data-i')];
+        if (!h) return;
+        $('prompt').value = h.originalPrompt || '';
+        $('goal').value = h.goal || '';
+        if (h.target && TARGETS[h.target] !== undefined) $('target').value = h.target;
+        syncOpenBtn();
+        last = { originalPrompt: h.originalPrompt, goal: h.goal, target: h.target, style: h.style,
+                 optimizedPrompt: h.optimizedPrompt, changes: h.changes,
+                 originalScore: h.originalScore, optimizedScore: h.optimizedScore };
+        render(last);
+        window.scrollTo(0, 0);
+      };
+    });
+  }
 </script>
 </body></html>`;
   }
