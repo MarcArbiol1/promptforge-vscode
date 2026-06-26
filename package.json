@@ -1,0 +1,73 @@
+{
+  "name": "promptforge",
+  "displayName": "PromptForge",
+  "description": "Score and optimize your prompts with your own local AI (Ollama / Gemma). Paste a prompt, get a 0-100 score, and a better rewrite — without leaving your editor.",
+  "version": "0.1.0",
+  "publisher": "marc",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": ["Machine Learning", "Other"],
+  "keywords": ["prompt", "ollama", "gemma", "local", "ai", "llm", "optimize"],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yourname/promptforge-vscode"
+  },
+  "activationEvents": [],
+  "main": "./extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "promptforge",
+          "title": "PromptForge",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "promptforge": [
+        {
+          "id": "promptforge.panel",
+          "name": "PromptForge",
+          "type": "webview"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "promptforge.forgeSelection",
+        "title": "PromptForge: Forge selected text as prompt"
+      },
+      {
+        "command": "promptforge.focus",
+        "title": "PromptForge: Open panel"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "promptforge.forgeSelection",
+          "when": "editorHasSelection",
+          "group": "1_modification"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "PromptForge",
+      "properties": {
+        "promptforge.ollamaUrl": {
+          "type": "string",
+          "default": "http://localhost:11434",
+          "description": "Base URL of your local Ollama server."
+        },
+        "promptforge.model": {
+          "type": "string",
+          "default": "gemma3:4b",
+          "description": "Default model to use for scoring and optimizing."
+        }
+      }
+    }
+  }
+}
