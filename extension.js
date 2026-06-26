@@ -3,6 +3,8 @@
 
 const vscode = require("vscode");
 const http = require("http");
+const https = require("https");
+const crypto = require("crypto");
 
 const HISTORY_KEY = "promptforge.history";
 const HISTORY_MAX = 25;
@@ -47,11 +49,13 @@ function httpJson(method, urlStr, bodyObj) {
     } catch (e) {
       return reject(new Error("Bad Ollama URL: " + urlStr));
     }
+    const isHttps = u.protocol === "https:";
+    const lib = isHttps ? https : http;
     const data = bodyObj ? JSON.stringify(bodyObj) : null;
-    const req = http.request(
+    const req = lib.request(
       {
         hostname: u.hostname,
-        port: u.port || 80,
+        port: u.port || (isHttps ? 443 : 80),
         path: u.pathname + u.search,
         method,
         headers: data
@@ -60,13 +64,16 @@ function httpJson(method, urlStr, bodyObj) {
         timeout: 300000,
       },
       (res) => {
-        let chunks = "";
-        res.on("data", (d) => (chunks += d));
+        // Collect raw Buffers and decode once, so multi-byte UTF-8 characters
+        // (accents, curly quotes, emoji) split across chunks aren't corrupted.
+        const chunks = [];
+        res.on("data", (d) => chunks.push(d));
         res.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf8");
           try {
-            resolve(JSON.parse(chunks));
+            resolve(JSON.parse(text));
           } catch (e) {
-            reject(new Error("Bad response from Ollama: " + chunks.slice(0, 200)));
+            reject(new Error("Bad response from Ollama: " + text.slice(0, 200)));
           }
         });
       }
@@ -256,9 +263,9 @@ function cleanScores(raw) {
   return {
     scores: clean,
     total,
-    strengths: raw.strengths || [],
-    weaknesses: raw.weaknesses || [],
-    summary: raw.summary || "",
+    strengths: Array.isArray(raw.strengths) ? raw.strengths : [],
+    weaknesses: Array.isArray(raw.weaknesses) ? raw.weaknesses : [],
+    summary: typeof raw.summary === "string" ? raw.summary : "",
   };
 }
 
@@ -277,8 +284,8 @@ async function optimizePrompt(model, prompt, goal, target, style) {
     })
   );
   return {
-    optimizedPrompt: (out.optimized_prompt || "").trim(),
-    changes: out.changes || [],
+    optimizedPrompt: (typeof out.optimized_prompt === "string" ? out.optimized_prompt : "").trim(),
+    changes: Array.isArray(out.changes) ? out.changes : [],
   };
 }
 
@@ -352,7 +359,9 @@ class PromptForgeProvider {
     webviewView.webview.html = this.html();
     const post = (m) => webviewView.webview.postMessage(m);
 
-    webviewView.webview.onDidReceiveMessage(async (msg) => {
+    webviewView.onDidDispose(() => { this.view = null; this.ready = false; });
+
+    const _sub = webviewView.webview.onDidReceiveMessage(async (msg) => {
       try {
         if (msg.type === "ready") {
           const models = await listModels();
@@ -405,13 +414,13 @@ class PromptForgeProvider {
           const out = extractJson(
             await ollamaGenerate(msg.model, tokenSaveTemplate(msg.text), { forceJson: true, temperature: 0.3 })
           );
-          const compressed = (out.optimized_prompt || "").trim();
+          const compressed = (typeof out.optimized_prompt === "string" ? out.optimized_prompt : "").trim();
           let score = null;
           if (compressed) {
             post({ type: "status", status: "Re-scoring…" });
             score = await scorePrompt(msg.model, compressed, msg.goal);
           }
-          post({ type: "reoptimized", mode: "token", optimizedPrompt: compressed, changes: out.changes || [], optimizedScore: score });
+          post({ type: "reoptimized", mode: "token", optimizedPrompt: compressed, changes: Array.isArray(out.changes) ? out.changes : [], optimizedScore: score });
           return;
         }
 
@@ -434,7 +443,20 @@ class PromptForgeProvider {
 
         if (msg.type === "copyOpen") {
           await vscode.env.clipboard.writeText(msg.text || "");
-          if (msg.url) await vscode.env.openExternal(vscode.Uri.parse(msg.url));
+          if (msg.url) {
+            let uri = null;
+            try { uri = vscode.Uri.parse(msg.url, true); } catch (e) { uri = null; }
+            // Only open web URLs — block file:/javascript:/vscode: etc. that a
+            // hostile workspace could inject via the customTargets setting.
+            if (uri && (uri.scheme === "http" || uri.scheme === "https")) {
+              await vscode.env.openExternal(uri);
+            } else {
+              vscode.window.showWarningMessage(
+                "PromptForge: target URL must be http(s). Prompt copied — tab not opened."
+              );
+              return;
+            }
+          }
           vscode.window.showInformationMessage(
             "PromptForge: prompt copied — paste it (Cmd/Ctrl+V) in the opened tab."
           );
@@ -448,6 +470,16 @@ class PromptForgeProvider {
             vscode.window.showInformationMessage("PromptForge: inserted into editor.");
           } else {
             vscode.window.showWarningMessage("PromptForge: open a file to insert into.");
+          }
+          return;
+        }
+
+        if (msg.type === "updateHistory") {
+          // A style re-optimize or token-save changed the result; keep the saved
+          // entry in sync so restoring it shows what the user actually saw.
+          if (msg.entry && msg.entry.originalPrompt) {
+            await this.pushHistory(msg.entry);
+            post({ type: "history", history: this.history() });
           }
           return;
         }
@@ -467,6 +499,7 @@ class PromptForgeProvider {
         post({ type: "error", error: e.message });
       }
     });
+    this.context.subscriptions.push(_sub);
   }
 
   setPrompt(text) {
@@ -484,9 +517,10 @@ class PromptForgeProvider {
   }
 
   html() {
+    const nonce = crypto.randomBytes(16).toString("base64");
     return /* html */ `<!DOCTYPE html>
 <html><head><meta charset="UTF-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';">
 <style>
   :root { --good:#4ade80; --mid:#fbbf24; --bad:#f87171; }
   body { font-family: var(--vscode-font-family); font-size: var(--vscode-font-size);
@@ -610,17 +644,19 @@ class PromptForgeProvider {
   <h2>History <button id="clearHist" class="chip" style="float:right">clear</button></h2>
   <div id="history"></div>
 
-<script>
+<script nonce="${nonce}">
   const vscode = acquireVsCodeApi();
   const $ = (id) => document.getElementById(id);
   const color = (p) => p >= 0.75 ? 'var(--good)' : p >= 0.5 ? 'var(--mid)' : 'var(--bad)';
-  const esc = (s) => String(s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+  const esc = (s) => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const estTokens = (s) => Math.max(0, Math.ceil((s || '').length / 4));
 
   let TARGETS = { 'Any model': '' };
   let history = [];
   let last = null;       // last full result (for re-optimize context)
   let curStyle = 'Balanced';
+  let busy = false;      // true while a model operation is in flight
+  let barsPrompt = '';   // the prompt whose scores the bars currently show
 
   const TEMPLATES = {
     '— none —': { prompt: '', goal: '' },
@@ -648,9 +684,14 @@ class PromptForgeProvider {
 
   // Single lock so only one model operation runs at a time.
   function setBusy(b) {
+    busy = b;
     $('go').disabled = b;
     $('tokensave').disabled = b;
     document.querySelectorAll('.chip[data-style]').forEach(c => c.disabled = b);
+  }
+  function currentOptimized() {
+    const t = $('optimized').textContent;
+    return (!t || t === '(none generated)') ? '' : t;
   }
 
   vscode.postMessage({ type: 'ready' });
@@ -678,9 +719,13 @@ class PromptForgeProvider {
       applyReoptimized(m);
     } else if (m.type === 'models') {
       const cur = $('model').value;
-      $('model').innerHTML = m.models.map(x => '<option>' + esc(x) + '</option>').join('');
-      if (m.models.includes(cur)) $('model').value = cur;
-      else if (m.defaultModel && m.models.includes(m.defaultModel)) $('model').value = m.defaultModel;
+      const oldList = Array.from($('model').options).map(o => o.value).join('\\u0000');
+      const newList = (m.models || []).join('\\u0000');
+      if (newList !== oldList) {  // only rebuild if the set actually changed
+        $('model').innerHTML = m.models.map(x => '<option>' + esc(x) + '</option>').join('');
+        if (m.models.includes(cur)) $('model').value = cur;
+        else if (m.defaultModel && m.models.includes(m.defaultModel)) $('model').value = m.defaultModel;
+      }
     } else if (m.type === 'history') {
       history = m.history || []; renderHistory();
     } else if (m.type === 'tip') {
@@ -692,7 +737,7 @@ class PromptForgeProvider {
   $('model').onfocus = () => vscode.postMessage({ type: 'refreshModels' });
 
   function bullets(id, arr) {
-    $(id).innerHTML = (arr && arr.length) ? arr.map(x => '<li>' + esc(x) + '</li>').join('') : '<li class="muted">—</li>';
+    $(id).innerHTML = (Array.isArray(arr) && arr.length) ? arr.map(x => '<li>' + esc(x) + '</li>').join('') : '<li class="muted">—</li>';
   }
 
   function renderBars(scores) {
@@ -707,26 +752,29 @@ class PromptForgeProvider {
         const dim = b.getAttribute('data-dim');
         const el = $('tip_' + dim);
         if (el.dataset.loaded) { el.style.display = el.style.display === 'none' ? 'block' : 'none'; return; }
+        if (busy || el.dataset.pending) return;            // don't stack requests
+        el.dataset.pending = '1';
         el.style.display = 'block'; el.textContent = 'Thinking…';
-        vscode.postMessage({ type: 'explain', model: $('model').value, prompt: last ? last.originalPrompt : $('prompt').value, dimension: dim });
+        // Explain the prompt whose scores these bars actually show.
+        const p = barsPrompt || (last ? last.originalPrompt : $('prompt').value);
+        vscode.postMessage({ type: 'explain', model: $('model').value, prompt: p, dimension: dim });
       };
     });
   }
   function showTip(dim, tip) {
     const el = $('tip_' + dim);
-    if (el) { el.textContent = '💡 ' + tip; el.dataset.loaded = '1'; el.style.display = 'block'; }
+    if (el) { el.textContent = '💡 ' + tip; el.dataset.loaded = '1'; delete el.dataset.pending; el.style.display = 'block'; }
   }
 
-  function setTokenMeta() {
-    const opt = $('optimized').textContent;
-    const orig = last ? last.originalPrompt : '';
-    const o = estTokens(orig), n = estTokens(opt);
-    let s = '~' + n + ' tokens';
-    if (orig) {
+  function setTokenMeta(baseText, label) {
+    const n = estTokens($('optimized').textContent);
+    if (baseText) {
+      const o = estTokens(baseText);
       const d = n - o; const pct = o ? Math.round(d / o * 100) : 0;
-      s = '~' + o + ' → ~' + n + ' tokens (' + (d >= 0 ? '+' : '') + pct + '%)';
+      $('tokmeta').textContent = (label || '') + '~' + o + ' → ~' + n + ' tokens (' + (d >= 0 ? '+' : '') + pct + '%)';
+    } else {
+      $('tokmeta').textContent = '~' + n + ' tokens';
     }
-    $('tokmeta').textContent = s;
   }
 
   function setStyleChips(style) {
@@ -745,12 +793,14 @@ class PromptForgeProvider {
       $('delta').textContent = (delta >= 0 ? '▲ +' : '▼ ') + delta;
       $('delta').style.color = delta >= 0 ? 'var(--good)' : 'var(--bad)';
       renderBars(d.optimizedScore.scores);
+      barsPrompt = d.optimizedPrompt || (last && last.optimizedPrompt) || '';
       $('summary').textContent = d.optimizedScore.summary || '';
       bullets('strengths', d.optimizedScore.strengths);
       bullets('weaknesses', d.optimizedScore.weaknesses);
     } else {
       $('optTotal').textContent = '—'; $('delta').textContent = '';
       renderBars(d.originalScore.scores);
+      barsPrompt = d.originalPrompt || (last && last.originalPrompt) || '';
       $('summary').textContent = d.originalScore.summary || '';
       bullets('strengths', d.originalScore.strengths);
       bullets('weaknesses', d.originalScore.weaknesses);
@@ -764,7 +814,7 @@ class PromptForgeProvider {
     $('optimized').textContent = d.optimizedPrompt || '(none generated)';
     if (last) last.baseOptimized = d.optimizedPrompt || '';
     bullets('changes', d.changes);
-    setTokenMeta();
+    setTokenMeta(d.originalPrompt || (last && last.originalPrompt) || '', 'your prompt → optimized: ');
     renderScores(d);
     $('diff').style.display = 'none'; $('difftoggle').textContent = '🔍 Show diff';
     if (d.originalOutput !== undefined || d.optimizedOutput !== undefined) {
@@ -786,11 +836,22 @@ class PromptForgeProvider {
     }
     $('optimized').textContent = m.optimizedPrompt || '(none generated)';
     bullets('changes', m.changes);
-    setTokenMeta();
+    if (m.mode === 'token') {
+      setTokenMeta(last ? last.baseOptimized : '', 'optimized → compressed: ');
+    } else {
+      setTokenMeta(last ? last.originalPrompt : '', 'your prompt → optimized: ');
+    }
     if (last) renderScores(last);
     $('diff').style.display = 'none'; $('difftoggle').textContent = '🔍 Show diff';
     // The local preview belonged to the previous prompt — it's now stale, so hide it.
     $('outwrap').style.display = 'none';
+    // Keep the saved history entry in sync with the rewrite the user now sees.
+    if (last && last.originalPrompt) {
+      vscode.postMessage({ type: 'updateHistory', entry: {
+        originalPrompt: last.originalPrompt, goal: last.goal, target: last.target, style: last.style,
+        optimizedPrompt: last.optimizedPrompt, changes: last.changes,
+        originalScore: last.originalScore, optimizedScore: last.optimizedScore } });
+    }
   }
 
   // ---- word-level diff (original prompt vs optimized) ----
@@ -815,7 +876,9 @@ class PromptForgeProvider {
   $('difftoggle').onclick = () => {
     if ($('diff').style.display === 'none') {
       if (!last) return;
-      $('diff').innerHTML = diffWords(last.originalPrompt || '', $('optimized').textContent || '');
+      const opt = currentOptimized();
+      if (!opt) { $('err').textContent = 'No optimized prompt to diff yet.'; return; }
+      $('diff').innerHTML = diffWords(last.originalPrompt || '', opt);
       $('diff').style.display = 'block'; $('difftoggle').textContent = '🔍 Hide diff';
     } else { $('diff').style.display = 'none'; $('difftoggle').textContent = '🔍 Show diff'; }
   };
@@ -857,24 +920,39 @@ class PromptForgeProvider {
     $('err').textContent = ''; $('status').style.display = 'none';
     $('results').style.display = 'none';
     setBusy(false);
-    last = null; curStyle = 'Balanced';
+    last = null; curStyle = 'Balanced'; barsPrompt = '';
+    setStyleChips('Balanced');
     $('prompt').focus();
   };
 
-  $('copy').onclick = () => vscode.postMessage({ type: 'copy', text: $('optimized').textContent });
-  $('copyOpen').onclick = () => vscode.postMessage({ type: 'copyOpen', text: $('optimized').textContent, url: TARGETS[$('target').value] });
-  $('insert').onclick = () => vscode.postMessage({ type: 'insert', text: $('optimized').textContent });
+  $('copy').onclick = () => {
+    const t = currentOptimized();
+    if (!t) { $('err').textContent = 'No optimized prompt to copy yet.'; return; }
+    vscode.postMessage({ type: 'copy', text: t });
+  };
+  $('copyOpen').onclick = () => {
+    const t = currentOptimized();
+    if (!t) { $('err').textContent = 'No optimized prompt to copy yet.'; return; }
+    vscode.postMessage({ type: 'copyOpen', text: t, url: TARGETS[$('target').value] });
+  };
+  $('insert').onclick = () => {
+    const t = currentOptimized();
+    if (!t) { $('err').textContent = 'No optimized prompt to insert yet.'; return; }
+    vscode.postMessage({ type: 'insert', text: t });
+  };
   $('clearHist').onclick = () => vscode.postMessage({ type: 'clearHistory' });
 
   function renderHistory() {
     if (!history.length) { $('history').innerHTML = '<p class="muted">No saved prompts yet.</p>'; return; }
     $('history').innerHTML = history.map((h, i) => {
-      const sc = h.optimizedScore ? h.optimizedScore.total : (h.originalScore ? h.originalScore.total : '?');
+      const sc = h.optimizedScore ? (h.optimizedScore.total + '/100')
+               : (h.originalScore ? ('orig ' + h.originalScore.total + '/100') : '—');
       return '<div class="hist" data-i="' + i + '"><div>' + esc((h.originalPrompt||'').slice(0,80)) +
-        '</div><div class="t">score ' + sc + '/100 · ' + esc(h.target||'') + '</div></div>';
+        '</div><div class="t">' + sc + ' · ' + esc(h.target||'') + '</div></div>';
     }).join('');
     document.querySelectorAll('.hist').forEach(el => {
       el.onclick = () => {
+        if (busy) return;   // don't swap state out from under an in-flight op
         const h = history[+el.getAttribute('data-i')];
         if (!h) return;
         $('prompt').value = h.originalPrompt || '';
@@ -909,7 +987,9 @@ function activate(context) {
       const editor = vscode.window.activeTextEditor;
       const text = editor ? editor.document.getText(editor.selection) : "";
       await vscode.commands.executeCommand("promptforge.panel.focus");
-      setTimeout(() => provider.setPrompt(text), 300);
+      // setPrompt queues via the ready/pendingPrompt handshake if the webview
+      // is still loading, so no fragile fixed delay is needed.
+      provider.setPrompt(text);
     })
   );
 }
