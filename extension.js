@@ -285,8 +285,10 @@ class PromptForgeProvider {
   }
   button.secondary { background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); }
   button:disabled { opacity:.5; cursor: wait; }
-  .check { display:flex; align-items:center; gap:6px; font-size:12px; color: var(--vscode-descriptionForeground); }
-  .check input { width:auto; }
+  .check { display:flex; align-items:flex-start; gap:6px; font-size:12px; color: var(--vscode-descriptionForeground); }
+  .check input { width:auto; margin-top:2px; }
+  .hint { opacity:.7; }
+  .intro { font-size:12px; color: var(--vscode-descriptionForeground); margin: 2px 0 12px; line-height:1.5; }
   #results { display:none; }
   .bigscore { font-size: 34px; font-weight: 800; }
   .bigscore small { font-size: 14px; color: var(--vscode-descriptionForeground); font-weight:600; }
@@ -305,15 +307,16 @@ class PromptForgeProvider {
   #err { color: var(--bad); font-size:12px; margin-top:8px; }
 </style></head>
 <body>
+  <p class="intro">Turns a rough prompt into an <b>optimized prompt</b> you can paste into any model. Scored & improved locally — nothing leaves your machine.</p>
   <label for="prompt">Your prompt</label>
-  <textarea id="prompt" rows="5" placeholder="Paste the prompt you want to test…"></textarea>
+  <textarea id="prompt" rows="5" placeholder="Paste the rough prompt you want to improve…"></textarea>
   <label for="goal">What result are you seeking? (optional)</label>
-  <textarea id="goal" rows="2" placeholder="e.g. concise React component with comments"></textarea>
+  <textarea id="goal" rows="2" placeholder="e.g. an email that sounds professional and convinces my boss"></textarea>
   <div class="row">
     <select id="model" style="flex:1"></select>
   </div>
   <div class="row">
-    <label class="check"><input type="checkbox" id="run" checked> Run & compare outputs</label>
+    <label class="check"><input type="checkbox" id="run"> Also preview a sample answer on local AI <span class="hint">(writes an actual answer — usually leave off)</span></label>
   </div>
   <div class="row">
     <button id="go">🔨 Forge it</button>
@@ -322,7 +325,14 @@ class PromptForgeProvider {
   <div id="err"></div>
 
   <div id="results">
-    <h2>Score</h2>
+    <h2>✨ Optimized prompt — copy this into your model</h2>
+    <div class="pre" id="optimized"></div>
+    <div class="row">
+      <button id="copy">📋 Copy prompt</button>
+      <button id="insert" class="secondary">Insert into editor</button>
+    </div>
+    <h2>What changed</h2><ul id="changes"></ul>
+    <h2>Score of your original prompt</h2>
     <div class="row" style="align-items:flex-start">
       <div class="bigscore"><span id="total">0</span><small>/100</small></div>
       <div style="flex:1" id="bars"></div>
@@ -330,16 +340,9 @@ class PromptForgeProvider {
     <p class="muted" id="summary"></p>
     <h2>✅ Strengths</h2><ul id="strengths"></ul>
     <h2>⚠️ Weaknesses</h2><ul id="weaknesses"></ul>
-    <h2>✨ Optimized prompt</h2>
-    <div class="pre" id="optimized"></div>
-    <div class="row">
-      <button id="copy">Copy</button>
-      <button id="insert" class="secondary">Insert into editor</button>
-    </div>
-    <h2>What changed</h2><ul id="changes"></ul>
     <div id="outwrap">
-      <h2>Output — original</h2><div class="pre" id="origOut"></div>
-      <h2>Output — optimized</h2><div class="pre" id="optOut"></div>
+      <h2>Local preview — your prompt</h2><div class="pre" id="origOut"></div>
+      <h2>Local preview — optimized prompt</h2><div class="pre" id="optOut"></div>
     </div>
   </div>
 
